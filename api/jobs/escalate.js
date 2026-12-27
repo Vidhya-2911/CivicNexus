@@ -1,0 +1,3 @@
+import {db} from 'hatchable';
+export const access='scheduler'; export const methods=['POST'];
+export default async function(req,res){const q=await db.query("UPDATE civic_complaints SET escalated=true,escalation_time=now(),updated_at=now() WHERE escalated=false AND status NOT IN ('resolved','closed','rejected') AND updated_at < now()-interval '48 hours' RETURNING id,tracking_code");for(const c of q.rows)await db.query("INSERT INTO civic_updates (complaint_id,status,note) VALUES ($1,'escalated','Automatically escalated after 48 hours without a status update.')",[c.id]);return res.json({escalated:q.rows.length,complaints:q.rows});}

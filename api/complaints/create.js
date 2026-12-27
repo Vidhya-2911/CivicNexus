@@ -1,0 +1,19 @@
+import {db,storage} from 'hatchable';
+import crypto from 'node:crypto';
+export const access='public';
+export const methods=['POST'];
+const departments={roads:'Roads & Highways',water:'Water Supply',drainage:'Drainage',lighting:'Electricity',waste:'Sanitation',other:'General Services'};
+const weights={roads:2,water:3,drainage:3,lighting:2,waste:1,other:1};
+export default async function(req,res){
+ const b=req.body||{};const category=String(b.category||'');const title=String(b.title||'').trim();const description=String(b.description||'').trim();const latitude=Number(b.latitude);const longitude=Number(b.longitude);
+ if(!departments[category]||title.length<4||title.length>100||description.length<12||description.length>2000)return res.status(400).json({error:'Please provide a valid category, title and description.'});
+ if(!Number.isFinite(latitude)||!Number.isFinite(longitude)||Math.abs(latitude)>90||Math.abs(longitude)>180)return res.status(400).json({error:'A valid GPS location is required.'});
+ const userId=String(b.user_id||crypto.randomUUID());if(!/^[a-f0-9-]{36}$/i.test(userId))return res.status(400).json({error:'Invalid supporter identity.'});
+ let duplicateOfId=null;const nearby=await db.query("SELECT * FROM (SELECT id,tracking_code,title,support_count,department,area_label,(6371000*2*ASIN(SQRT(LEAST(1,POWER(SIN(RADIANS(latitude-$1)/2),2)+COS(RADIANS($1))*COS(RADIANS(latitude))*POWER(SIN(RADIANS(longitude-$2)/2),2))))) AS distance_m FROM civic_complaints WHERE category=$3 AND status NOT IN ('resolved','closed','rejected') AND latitude BETWEEN $1-0.004 AND $1+0.004 AND longitude BETWEEN $2-0.004 AND $2+0.004) n WHERE distance_m<=300 ORDER BY distance_m ASC LIMIT 1",[latitude,longitude,category]);
+ if(nearby.rows.length){if(!b.force_new)return res.status(409).json({error:'A nearby open report already exists.',duplicate:nearby.rows[0]});duplicateOfId=nearby.rows[0].id;}
+ let photoKey=null;if(b.photo_data){const match=String(b.photo_data).match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);if(!match)return res.status(415).json({error:'Photo must be JPG, PNG, or WebP.'});const binary=atob(match[2]);if(binary.length>1400000)return res.status(413).json({error:'Photo is too large.'});const bytes=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);const ext=match[1]==='image/jpeg'?'jpg':match[1]==='image/png'?'png':'webp';photoKey='civic-photos/'+crypto.randomUUID()+'.'+ext;await storage.put(photoKey,bytes,match[1]);}
+ const trackingCode='CN-'+crypto.randomUUID().replace(/-/g,'').slice(0,10).toUpperCase();const score=weights[category]*10+5;
+ const result=await db.query('INSERT INTO civic_complaints(tracking_code,category,title,description,language,latitude,longitude,area_label,photo_key,department,duplicate_of_id,support_count,priority_score) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12) RETURNING id,tracking_code,status,created_at,department,priority_score,support_count',[trackingCode,category,title,description,b.language==='ta'?'ta':'en',latitude,longitude,String(b.area_label||'').slice(0,120),photoKey,departments[category],duplicateOfId,score]);
+ const c=result.rows[0];await db.query('INSERT INTO complaint_supports(complaint_id,user_id) VALUES($1,$2) ON CONFLICT(complaint_id,user_id) DO NOTHING',[c.id,userId]);await db.query('INSERT INTO civic_updates(complaint_id,status,note) VALUES($1,$2,$3)',[c.id,'submitted','Complaint received and routed to '+c.department+'.']);
+ return res.status(201).json({complaint:{id:c.id,tracking_code:c.tracking_code,status:c.status,created_at:c.created_at,department:c.department,priority_score:c.priority_score,support_count:c.support_count}});
+}
